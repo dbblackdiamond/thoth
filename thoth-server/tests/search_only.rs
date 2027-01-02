@@ -2465,6 +2465,9 @@ enum To {
     SearchOnly,
     /// A Data Replica, little left of the allowance for its Node.
     Spent,
+    /// A Data Replica back from a stop, by a transfer that the writes do not outrun: on time, its log
+    /// with four times the room.
+    Ample,
 }
 
 /// Four clients write 256 KiB documents all along, each pausing 250 ms after one, so that they fill
@@ -2476,12 +2479,12 @@ enum To {
 /// stop. Either way the log stays within the budget, but for 3 s of writes.
 fn sent_under_load(to: To) {
     const DOCUMENT: u64 = 256 << 10;
-    const BUDGET: u64 = 192 * DOCUMENT;
+    let budget = if to == To::Ample { 768 } else { 192 } * DOCUMENT;
     let network = InMemoryNetwork::new(0, Faults::default());
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let config = |dir: &tempfile::TempDir| {
         let mut config = node_config(dir.path(), Duration::from_secs(30));
-        config.server.replication_log_bytes = BUDGET;
+        config.server.replication_log_bytes = budget;
         config.server.replication_retention = Some((16, 16));
         config.server.snapshot_chunk_bytes = Some(DOCUMENT as usize);
         config.server.ingest_wait = Duration::from_millis(100);
@@ -2499,7 +2502,7 @@ fn sent_under_load(to: To) {
     let p = led(&nodes, identity);
     let other = |n: &usize| data.contains(&ids[*n]) && *n != p;
     let target = match to {
-        To::Back | To::Spent => (0..4).find(other).unwrap(),
+        To::Back | To::Spent | To::Ample => (0..4).find(other).unwrap(),
         To::Added | To::SearchOnly => (0..4).find(|&n| !data.contains(&ids[n])).unwrap(),
     };
     let (api, replica) = (nodes[p].api.clone(), replica_on(&nodes[p], identity));
@@ -2550,8 +2553,12 @@ fn sent_under_load(to: To) {
     }
     // More than the 168 its log may take, at the rate those 60 were written, in chunks of one's size:
     // past any doubt where it is to be given up.
-    let needed = matches!(to, To::Back | To::Added);
-    let outrun = if needed { 1.2 } else { 1.6 };
+    let outrun = match to {
+        To::Back | To::Added => 1.2,
+        To::SearchOnly | To::Spent => 1.6,
+        To::Ample => 0.0,
+    };
+    let (slows, waited_for) = (outrun == 1.2, outrun < 1.6);
     let each = took.mul_f64(outrun * 168.0 / 60.0 / (sent / DOCUMENT).max(1) as f64);
     let on_time = if to == To::Added {
         let drains = (0..4).find(other).unwrap();
@@ -2583,7 +2590,7 @@ fn sent_under_load(to: To) {
             logged.push((now, written));
             burst = burst.max(written - logged[0].1);
             // One given up is enough where none is waited for.
-            if whole() || (!needed && tried.len() > 1) {
+            if whole() || (!waited_for && tried.len() > 1) {
                 break whole();
             }
             if since.elapsed() > Duration::from_secs(120) {
@@ -2610,9 +2617,9 @@ fn sent_under_load(to: To) {
         burst / DOCUMENT
     );
     // And a segment, a quarter of it.
-    assert!(most <= BUDGET / 4 * 5 + burst, "{most} bytes held");
-    assert_eq!(slowed, needed, "{} transfers", tried.len());
-    assert!(whole_meanwhile || !needed, "{} transfers", tried.len());
+    assert!(most <= budget / 4 * 5 + burst, "{most} bytes held");
+    assert_eq!(slowed, slows, "{} transfers", tried.len());
+    assert!(whole_meanwhile || !waited_for, "{} transfers", tried.len());
     assert!(replica.slowed().is_none(), "slowed still");
     restore(&network, ids[target], on_time);
     until(
@@ -2670,4 +2677,11 @@ fn writes_are_never_slowed_for_a_shard_snapshot_to_a_search_only_replica() {
 #[test]
 fn writes_are_not_slowed_for_a_node_with_too_little_left_of_its_allowance() {
     sent_under_load(To::Spent);
+}
+
+/// RS5, thoth-ng-5eyq.26.4: nor is the allowance spent, as no write waits. Fails with them held as
+/// soon as the transfer fits.
+#[test]
+fn writes_are_not_slowed_for_a_shard_snapshot_to_a_data_replica_that_they_do_not_outrun() {
+    sent_under_load(To::Ample);
 }

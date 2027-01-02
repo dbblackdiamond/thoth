@@ -6,6 +6,7 @@ mod common;
 mod harness;
 
 use harness::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thoth_engine::log::{Ack, Engine, Shard};
@@ -545,6 +546,146 @@ fn writes_held_to_a_rate_go_in_order_each_in_its_turn_and_at_once_when_it_is_lif
             write.await.unwrap().unwrap();
         }
         assert!(since.elapsed() < Duration::from_millis(100));
+    });
+}
+
+/// Small writes of many clients held to a rate get it, however short the turn of each is next to
+/// what a timer oversleeps, a millisecond at the least here too; and a Shard idle for a while bursts
+/// by no more than that is worth. Fails with what is late at each turn lost: some 1,000 a second at
+/// the most, whatever the rate.
+#[test]
+fn small_writes_of_many_clients_get_the_rate_they_are_held_to() {
+    run(async {
+        let group = Arc::new(Group::start(Setup::paused(93)).await);
+        let p = group.wait_primary(None).await;
+        for rate in [500, 5_000] {
+            group.replica(p).slow_writes(None);
+            group.replica(p).slow_writes(Some(Writes {
+                bytes: f64::MAX,
+                entries: f64::from(rate),
+            }));
+            // A second of them, then, idle for five, a tenth of one.
+            for writes in [rate, rate / 10] {
+                let next = Arc::new(AtomicU32::new(0));
+                let since = tokio::time::Instant::now();
+                let clients = (0..256).map(|_| {
+                    let (group, next) = (Arc::clone(&group), Arc::clone(&next));
+                    tokio::spawn(async move {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::SeqCst);
+                            if i >= writes {
+                                return;
+                            }
+                            let op = format!("{rate}-{writes}-{i}");
+                            let (holds, long) = (mutations(&op, "v"), Duration::from_secs(60));
+                            let write = group.replica(p).write(op.into(), holds, long);
+                            write.await.unwrap();
+                        }
+                    })
+                });
+                for client in clients.collect::<Vec<_>>() {
+                    client.await.unwrap();
+                }
+                let (took, due) = (
+                    since.elapsed().as_secs_f64(),
+                    f64::from(writes) / f64::from(rate),
+                );
+                assert!(
+                    (due - 0.02..due + 0.1).contains(&took),
+                    "{writes} at {rate}/s: {took} s"
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    });
+}
+
+/// Held by their bytes, small writes add as many to the Replication WAL as they are held to: each is
+/// charged its record, of which its frames are less than half. Fails charged those alone, at some
+/// 22,000 bytes a second.
+#[test]
+fn small_writes_held_by_their_bytes_add_that_many_to_the_log() {
+    run(async {
+        let group = Group::start(Setup::paused(94)).await;
+        let p = group.wait_primary(None).await;
+        group.replica(p).slow_writes(Some(Writes {
+            bytes: 10e3,
+            entries: f64::MAX,
+        }));
+        let (before, since) = (group.replica(p).written().0, tokio::time::Instant::now());
+        for i in 0..200 {
+            group.write(p, &format!("op-{i}"), "v").await.unwrap();
+        }
+        let added = group.replica(p).written().0.bytes - before.bytes;
+        let a_second = added / since.elapsed().as_secs_f64();
+        assert!((9e3..11e3).contains(&a_second), "{a_second} bytes");
+    });
+}
+
+/// A write that waits for its turn says so at each look ([`Replica::written`]), not at the first
+/// alone. Fails where it says so as it begins to wait.
+#[test]
+fn a_write_that_waits_says_so_at_each_look() {
+    run(async {
+        let group = Arc::new(Group::start(Setup::paused(95)).await);
+        let p = group.wait_primary(None).await;
+        group.replica(p).slow_writes(Some(Writes {
+            bytes: f64::MAX,
+            entries: 0.1,
+        }));
+        group.write(p, "first", "v").await.unwrap();
+        assert!(!group.replica(p).written().1, "it went at once");
+        let waits = spawn(&group, p, "waits", Duration::from_secs(60));
+        for second in 1..10 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(group.replica(p).written().1, "{second} s");
+        }
+        waits.await.unwrap().unwrap();
+        assert!(group.replica(p).written().1, "until it went");
+        assert!(!group.replica(p).written().1, "no more");
+    });
+}
+
+/// A write that waits goes as soon as what it waits for is worked off at the rate there is, or is
+/// given back: at once as the rate is raised a thousandfold, where a Batch of some 2 MiB at 64 KiB a
+/// second had it wait 32 s; and as the one before it, its turn 20 s long, is refused by the throttle
+/// after a second. Fails where it sleeps until a time worked out as it began to wait.
+#[test]
+fn a_waiting_write_goes_once_the_rate_is_raised_or_the_turn_before_it_given_back() {
+    run(async {
+        let group = Arc::new(Group::start(Setup::paused(96)).await);
+        let p = group.wait_primary(None).await;
+        let (replica, long) = (group.replica(p), Duration::from_secs(60));
+        let by_bytes = |bytes| Writes {
+            bytes,
+            entries: f64::MAX,
+        };
+        replica.slow_writes(Some(by_bytes(65_536.0)));
+        let large = "x".repeat(1 << 20);
+        group.write(p, "large", &large).await.unwrap();
+        let since = tokio::time::Instant::now();
+        let waits = spawn(&group, p, "raised", long);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        replica.slow_writes(Some(by_bytes(65_536e3)));
+        waits.await.unwrap().unwrap();
+        let took = since.elapsed();
+        assert!(took < Duration::from_millis(1_100), "raised: {took:?}");
+
+        replica.slow_writes(None);
+        replica.slow_writes(Some(Writes {
+            bytes: f64::MAX,
+            entries: 0.05,
+        }));
+        group.shard(p).shut_throttle(true);
+        let since = tokio::time::Instant::now();
+        let refused = spawn(&group, p, "refused", INGEST_WAIT);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waits = spawn(&group, p, "next", long);
+        assert!(held_back(&refused.await.unwrap()));
+        group.shard(p).shut_throttle(false);
+        waits.await.unwrap().unwrap();
+        let took = since.elapsed();
+        assert!(took < Duration::from_millis(1_200), "given back: {took:?}");
     });
 }
 

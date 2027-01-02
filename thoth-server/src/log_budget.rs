@@ -16,6 +16,7 @@ use thoth_engine::fs::Fs;
 use thoth_engine::log::ShardIdentity;
 use thoth_replication::group::{Replica, LOG_BYTES_KEPT};
 use thoth_replication::SEGMENT_BYTES;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 /// The bytes the Replication WALs of this Node take on its disk.
@@ -145,7 +146,7 @@ pub(crate) async fn keep(
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut unread, mut over) = (Backoff::default(), Over::default());
-    let mut slowing = Slowing::new(budget.slowing);
+    let (mut slowing, mut cutting) = (Slowing::new(budget.slowing), JoinSet::new());
     loop {
         every.tick().await;
         let (fs, dir) = (Arc::clone(&fs), budget.dir.clone());
@@ -162,8 +163,8 @@ pub(crate) async fn keep(
             }
             Err(_) => return,
         };
-        // Held for no wait but each cut's own, which its Raft's end ends: a Replica stopped lets go
-        // of its Shard.
+        // Held for no wait: a cut's own hold, which its Raft's end ends, is of its Replica alone, so
+        // one stopped lets go of its Shard.
         let Some(replicas) = replicas() else {
             return;
         };
@@ -189,7 +190,9 @@ pub(crate) async fn keep(
             let (least, entries) = (shards * LOG_BYTES_KEPT, counts.iter().sum::<u64>());
             tracing::warn!(held, budget = bytes, entries, shards, least, "the Replication WALs take more than their budget (server.replication_log_bytes) or 4,000,000 entries, and no more of them can go: each Shard keeps 8 MiB (`least` in all), and what its Engine has not made durable yet");
         }
-        if !is_over {
+        // Cuts wait for the disk, for as long as it takes: the looks do not wait for them.
+        while cutting.try_join_next().is_some() {}
+        if !is_over || !cutting.is_empty() {
             continue;
         }
         let largest = if to_bytes.is_some() { &sizes } else { &counts };
@@ -201,13 +204,12 @@ pub(crate) async fn keep(
             Some((*size, (Arc::downgrade(r), r.log_cut(to.0, to.1)?)))
         });
         let cuts = futures_util::stream::iter(due(cuts.collect()));
-        drop(replicas);
         let cut = |(_, (replica, through)): (u64, (Weak<Replica>, u64))| async move {
             if let Some(replica) = replica.upgrade() {
                 replica.cut_log(through).await;
             }
         };
-        cuts.for_each_concurrent(AT_ONCE, cut).await;
+        cutting.spawn(cuts.for_each_concurrent(AT_ONCE, cut));
     }
 }
 

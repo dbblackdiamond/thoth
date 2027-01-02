@@ -919,14 +919,13 @@ impl Replica {
     /// The rate its writes are held to ([`Self::slow_writes`]): for tests.
     #[doc(hidden)]
     pub fn slowed(&self) -> Option<Writes> {
-        *self.pace.rate.borrow()
+        self.pace.state().rate
     }
 
     /// What its Replication WAL took since it opened, and whether a write waited for
     /// [`Self::slow_writes`] since this was last asked.
     pub fn written(&self) -> (Writes, bool) {
-        let waited = std::mem::take(&mut self.pace.state().waited);
-        (self.wal.written().into(), waited)
+        (self.wal.written().into(), self.pace.waited())
     }
 
     /// Gives up the Shard snapshots in transfer without which its Replication WAL could be cut to
@@ -1307,13 +1306,13 @@ impl Replica {
         wait: Option<Duration>,
     ) -> Result<Written, WriteError> {
         self.first_answer().await;
-        let (named, bytes) = ((&batch.op_id[..], &payload_hash), batch.frames.len());
+        let named = (&batch.op_id[..], &payload_hash);
         let deadline = wait.map(|w| tokio::time::Instant::now() + w);
         loop {
             // Admitted at once, as most are, it is proposed whatever the metrics say, for openraft to
             // decide, and one sent before for its apply to find: looked for only before a wait, as
             // that reads the Operation directory.
-            let admitted = self.admit(shard, client, bytes, deadline).now_or_never();
+            let admitted = self.admit(shard, client, &batch, deadline).now_or_never();
             let admitted = match admitted {
                 Some(Ok(admitted)) => admitted,
                 Some(Err(e @ WriteError::TooLarge { .. })) => return Err(e),
@@ -1321,7 +1320,7 @@ impl Replica {
                     if let Some(written) = self.sent_before(shard, named).await? {
                         return Ok(written);
                     }
-                    let admitted = pin!(self.admit(shard, client, bytes, deadline));
+                    let admitted = pin!(self.admit(shard, client, &batch, deadline));
                     match select(admitted, pin!(self.moved_on())).await {
                         // For its router to send on, where its lease ran out as it waited.
                         Either::Left((Err(held @ WriteError::Backpressure { .. }), _)) => {
@@ -1389,20 +1388,21 @@ impl Replica {
         }
     }
 
-    /// Waits until `deadline`, if any, for what a Batch of `bytes` frame bytes needs before it is
-    /// proposed, in this order: its Seqs of the Ingest throttle, for a `client`'s Batch of so many
+    /// Waits until `deadline`, if any, for what `batch` needs before it is proposed, in this order: its
+    /// turn, where writes are slowed ([`Pace`]); its Seqs of the Ingest throttle, for a `client`'s Batch of so many
     /// mutations (L12); one entry and its bytes of the group's [`Budget`], given back once openraft
     /// answers it; its bytes of the Engine's, given back once it is in the Replication WAL (L10).
     /// Each is served in the order asked. Refused [`WriteError::Backpressure`] past `deadline`, or
-    /// [`WriteError::TooLarge`] if `bytes` alone are past the group's budget; all is given back then,
+    /// [`WriteError::TooLarge`] if its frames alone are past the group's budget; all is given back then,
     /// and where the wait is dropped.
     async fn admit(
         &self,
         shard: &Shard,
         client: Option<usize>,
-        bytes: usize,
+        batch: &ReplicatedBatch,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Admitted, WriteError> {
+        let bytes = batch.frames.len();
         let too_large = WriteError::TooLarge {
             bytes: bytes as u64,
             budget: self.budget.bytes,
@@ -1410,7 +1410,8 @@ impl Replica {
         let units = (u32::try_from(bytes).ok())
             .filter(|&b| u64::from(b) <= self.budget.bytes)
             .ok_or(too_large)?;
-        let place = self.pace.take(bytes, deadline).await;
+        let record = RECORD_BYTES + batch.op_id.len() + bytes;
+        let place = self.pace.take(record, deadline).await;
         let place = place.map_err(|retry_after| WriteError::Backpressure { retry_after })?;
         let passed = match (client, deadline) {
             (Some(mutations), Some(deadline)) => {
@@ -1837,24 +1838,55 @@ impl From<(u64, u64)> for Writes {
     }
 }
 
-/// Holds a Primary Replica's writes to a rate ([`Replica::slow_writes`]), each waiting until those
-/// before it took their part of it, in the order they asked.
+/// What a Batch's record in the Replication WAL takes beside its Op id and frames, within some 13
+/// bytes: its head, its log id, its times and its fields' names.
+const RECORD_BYTES: usize = 125;
+
+/// How late a write that waited for its turn may be, and those after it go at once to make up for
+/// it: a timer is a millisecond or two late, more on a busy machine, where a small write's turn may
+/// be far shorter. So it is all that a Shard idle for a while may burst by, too.
+const CREDIT: Duration = Duration::from_millis(10);
+
+/// Holds a Primary Replica's writes to a rate ([`Replica::slow_writes`]): one goes once what those
+/// before it added is worked off at that rate, in the order they asked.
 #[derive(Default)]
 struct Pace {
-    /// What they may add a second, if they are held.
-    rate: tokio::sync::watch::Sender<Option<Writes>>,
-    /// Of the write that waits for [`PaceState::free`]: the others wait for it, so that a turn wakes
-    /// one of them, not each.
-    turn: tokio::sync::Mutex<()>,
     state: Mutex<PaceState>,
+    /// Of the write that waits: the others wait for it, so that a turn wakes one of them, not each.
+    turn: tokio::sync::Mutex<()>,
+    /// Wakes that one to look again.
+    again: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 struct PaceState {
-    /// When the next write may go.
-    free: Option<tokio::time::Instant>,
-    /// Whether one waited ([`Replica::written`]).
+    /// What they may add a second, if they are held.
+    rate: Option<Writes>,
+    /// What those that went added and is not worked off as of `at`; less than nothing by
+    /// [`CREDIT`]'s worth at the most.
+    owed: Writes,
+    at: Option<tokio::time::Instant>,
+    /// Whether one waited ([`Pace::waited`]).
     waited: bool,
+}
+
+impl PaceState {
+    /// How long until the next write may go; none where they are not held.
+    fn wait(&mut self) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        let passed = (self.at.replace(now)).map_or(0.0, |at| (now - at).as_secs_f64());
+        let Some(rate) = self.rate else {
+            self.owed = Writes::default();
+            return None;
+        };
+        let left = |owed: f64, rate: f64| (owed - rate * passed).max(-rate * CREDIT.as_secs_f64());
+        self.owed = Writes {
+            bytes: left(self.owed.bytes, rate.bytes),
+            entries: left(self.owed.entries, rate.entries),
+        };
+        let longest = (self.owed.bytes / rate.bytes).max(self.owed.entries / rate.entries);
+        Some(Duration::from_secs_f64(longest.max(0.0)))
+    }
 }
 
 impl Pace {
@@ -1863,52 +1895,65 @@ impl Pace {
     }
 
     fn set(&self, rate: Option<Writes>) {
-        if rate.is_none() {
-            self.state().free = None;
+        let mut state = self.state();
+        if state.rate != rate {
+            // Until now, what was owed was worked off at the old one.
+            state.wait();
+            state.rate = rate;
+            self.again.notify_one();
         }
-        self.rate
-            .send_if_modified(|was| std::mem::replace(was, rate) != rate);
     }
 
-    /// The place of a write of `bytes`, waited for until `deadline`, if any; past it, how long until
-    /// the next may go. None, and nothing but this look, where writes are not held.
+    /// Whether a write waited since this was last asked: one that waits still looks again, and so
+    /// says it again.
+    fn waited(&self) -> bool {
+        let waited = std::mem::take(&mut self.state().waited);
+        if waited {
+            self.again.notify_one();
+        }
+        waited
+    }
+
+    /// The place of a write that adds `bytes`, waited for until `deadline`, if any; past it, how long
+    /// until the next may go. None, and nothing but this look, where writes are not held.
     async fn take(
         self: &Arc<Self>,
         bytes: usize,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<Place>, Option<Duration>> {
-        if self.rate.borrow().is_none() {
+        if self.state().rate.is_none() {
             return Ok(None);
         }
-        let mut rate = self.rate.subscribe();
-        let took = async {
+        let took = Writes {
+            bytes: bytes as f64,
+            entries: 1.0,
+        };
+        let turn = async {
             let _turn = self.turn.lock().await;
             loop {
-                let r = (*rate.borrow_and_update())?;
-                let free = {
-                    let (now, mut state) = (tokio::time::Instant::now(), self.state());
-                    let Some(free) = state.free.filter(|free| *free > now) else {
-                        let took = (bytes as f64 / r.bytes).max(1.0 / r.entries);
-                        let took = Duration::from_secs_f64(took);
-                        state.free = Some(now + took);
+                let wait = {
+                    let mut state = self.state();
+                    let wait = state.wait()?;
+                    if wait.is_zero() {
+                        state.owed.bytes += took.bytes;
+                        state.owed.entries += took.entries;
                         return Some(took);
-                    };
+                    }
                     state.waited = true;
-                    free
+                    wait
                 };
-                let _ = select(pin!(tokio::time::sleep_until(free)), pin!(rate.changed())).await;
+                let _ = tokio::time::timeout(wait, self.again.notified()).await;
             }
         };
         let took = match deadline {
-            None => took.await,
-            Some(deadline) => (tokio::time::timeout_at(deadline, took).await).map_err(|_| {
-                let free = self.state().free;
-                free.map(|free| free.saturating_duration_since(tokio::time::Instant::now()))
-            })?,
+            None => turn.await,
+            Some(deadline) => {
+                (tokio::time::timeout_at(deadline, turn).await).map_err(|_| self.state().wait())?
+            }
         };
         Ok(took.map(|took| Place {
             pace: Arc::clone(self),
-            took,
+            took: Some(took),
         }))
     }
 }
@@ -1917,19 +1962,23 @@ impl Pace {
 /// proposed.
 struct Place {
     pace: Arc<Pace>,
-    took: Duration,
+    took: Option<Writes>,
 }
 
 impl Place {
     fn spend(mut self) {
-        self.took = Duration::ZERO;
+        self.took = None;
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut state = self.pace.state();
-        state.free = state.free.and_then(|free| free.checked_sub(self.took));
+        if let Some(took) = self.took {
+            let mut state = self.pace.state();
+            state.owed.bytes -= took.bytes;
+            state.owed.entries -= took.entries;
+            self.pace.again.notify_one();
+        }
     }
 }
 

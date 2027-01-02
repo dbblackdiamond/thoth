@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thoth_engine::log::ShardIdentity;
 use thoth_replication::group::{NodeId, Replica, Writes, LEAST_ENTRIES, LOG_BYTES_KEPT};
+use thoth_replication::snapshot::Progress;
 use uuid::Uuid;
 
 /// The Shards some of whose writes waited in the last second for a Shard snapshot in transfer.
@@ -92,7 +93,8 @@ pub(crate) struct Transfer {
     short: bool,
 }
 
-/// Whether a transfer slows its Shard's writes: begun once at the most, as [`SLACK`] says.
+/// Whether a transfer slows its Shard's writes: begun, where they outrun it, once at the most, as
+/// [`SLACK`] says.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slows {
     NotYet,
@@ -114,10 +116,10 @@ impl Transfer {
     }
 
     /// What its Shard's writes may add to its Replication WAL a second from `now` on, for the log to
-    /// take [`DURING`] of its share by the transfer's end; `None` to leave them be. `sent` of the
-    /// `files` bytes of its files are answered. The writes added `wrote` a second before they were
-    /// slowed; the log holds `kept` of its `share` that no cut may take; `allowed` is what is left of
-    /// its Node's allowance.
+    /// take [`DURING`] of its share by the transfer's end; `None` to leave them be, as where they add
+    /// less already. `sent` of the `files` bytes of its files are answered. The writes added `wrote` a
+    /// second before they were slowed; the log holds `kept` of its `share` that no cut may take;
+    /// `allowed` is what is left of its Node's allowance.
     pub(crate) fn look(
         &mut self,
         now: Instant,
@@ -156,26 +158,33 @@ impl Transfer {
         };
         // What is left is refilled meanwhile.
         let spared = |time: f64| time <= allowed.as_secs_f64() + time / f64::from(REFILL);
+        // Looked at again a second on: writes that come back at once outrun it for that long.
+        let most = Writes {
+            bytes: room(DURING).bytes / time,
+            entries: room(DURING).entries / time,
+        };
+        let outrun = most.bytes < wrote.bytes || most.entries < wrote.entries;
         let slack = match now.duration_since(since) < SPEED_OVER {
             true => SLACK * SLACK,
             false => SLACK,
         };
-        self.late = match fits(time, room(1.0)) && spared(time) {
-            true => None,
-            false => self.late.or(Some(now)),
+        self.late = match outrun && !(fits(time, room(1.0)) && spared(time)) {
+            true => self.late.or(Some(now)),
+            false => None,
         };
         let late = (self.late).is_some_and(|since| now.duration_since(since) >= SPEED_OVER);
         self.slows = match self.slows {
-            Slows::NotYet if fits(time * slack, room(DURING)) && spared(time * slack) => Slows::Now,
+            Slows::NotYet if outrun && fits(time * slack, room(DURING)) && spared(time * slack) => {
+                Slows::Now
+            }
             Slows::Now if late => Slows::NoMore,
             as_it_was => as_it_was,
         };
-        self.short = self.slows != Slows::Now && fits(time, room(1.0)) && !spared(time);
-        let room = room(DURING);
-        // Never so little that one write is a wait of minutes.
-        (self.slows == Slows::Now).then(|| Writes {
-            bytes: (room.bytes / time).max(least.bytes).max(65_536.0),
-            entries: (room.entries / time).max(least.entries).max(1.0),
+        self.short = self.slows != Slows::Now && outrun && fits(time, room(1.0)) && !spared(time);
+        // Never so little that small writes stop.
+        (self.slows == Slows::Now && outrun).then(|| Writes {
+            bytes: most.bytes.max(least.bytes).max(65_536.0),
+            entries: most.entries.max(least.entries).max(1.0),
         })
     }
 }
@@ -218,8 +227,30 @@ impl Slow {
     }
 }
 
+/// What writes add a second in their fastest one `lately`, which the last one, `added`, may be; not
+/// where one `waited` in it, as it then says what they were held to.
+fn fastest(lately: Writes, added: Writes, waited: bool) -> Writes {
+    match waited {
+        true => lately,
+        false => Writes {
+            bytes: added.bytes.max(lately.bytes * 0.9),
+            entries: added.entries.max(lately.entries * 0.9),
+        },
+    }
+}
+
 /// A transfer, by its Shard, its Replica and when it began.
 type Key = (ShardIdentity, NodeId, Instant);
+
+/// What a look finds of a Shard's Replica.
+struct Seen {
+    shard: ShardIdentity,
+    /// What its log took since it opened, and whether a write waited since the last look.
+    written: (Writes, bool),
+    /// The Shard snapshots it sends Data Replicas, each with what its log holds meanwhile that no cut
+    /// may take.
+    sending: Vec<(Progress, Writes)>,
+}
 
 /// What a Node's looks at its Shards' writes and transfers tell each other.
 pub(crate) struct Slowing {
@@ -251,35 +282,54 @@ impl Slowing {
         &mut self,
         now: Instant,
         replicas: &[(ShardIdentity, Arc<Replica>)],
-        (held, most): ([&[u64]; 2], [u64; 2]),
+        logs: ([&[u64]; 2], [u64; 2]),
         data: impl Fn(NodeId) -> bool,
     ) {
+        let see = |(shard, replica): &(ShardIdentity, Arc<Replica>)| Seen {
+            shard: *shard,
+            written: replica.written(),
+            sending: (replica.sending().into_iter().filter(|s| data(s.to)))
+                .map(|s| (s, replica.kept_since(s.entry)))
+                .collect(),
+        };
+        let seen: Vec<Seen> = replicas.iter().map(see).collect();
+        let waited = seen.iter().filter(|s| s.written.1).count();
+        metrics::gauge!(SHARDS_SLOWED).set(waited as f64);
+        for ((_, replica), rate) in replicas.iter().zip(self.decide(now, &seen, logs)) {
+            replica.slow_writes(rate);
+        }
+    }
+
+    /// What the writes to each Shard `seen` are held to until the next look, if to anything.
+    fn decide(
+        &mut self,
+        now: Instant,
+        seen: &[Seen],
+        (held, most): ([&[u64]; 2], [u64; 2]),
+    ) -> Vec<Option<Writes>> {
         let secs = now
             .duration_since(std::mem::replace(&mut self.at, now))
             .as_secs_f64();
         let (before, mut sending) = (std::mem::take(&mut self.wrote), Vec::new());
         let mut waited = HashSet::new();
-        for (i, (shard, replica)) in replicas.iter().enumerate() {
-            let (written, held_back) = replica.written();
-            waited.extend(held_back.then_some(*shard));
-            let known = before.get(shard);
-            let fastest = known.map_or(Writes::default(), |(was, fastest)| match held_back {
-                true => *fastest,
-                false => Writes {
-                    bytes: ((written.bytes - was.bytes) / secs).max(fastest.bytes * 0.9),
-                    entries: ((written.entries - was.entries) / secs).max(fastest.entries * 0.9),
-                },
+        for (i, s) in seen.iter().enumerate() {
+            let (written, held_back) = s.written;
+            waited.extend(held_back.then_some(s.shard));
+            let known = before.get(&s.shard);
+            let wrote = known.map_or(Writes::default(), |(was, lately)| {
+                let added = Writes {
+                    bytes: (written.bytes - was.bytes) / secs,
+                    entries: (written.entries - was.entries) / secs,
+                };
+                fastest(*lately, added, held_back)
             });
-            self.wrote.insert(*shard, (written, fastest));
+            self.wrote.insert(s.shard, (written, wrote));
             // How fast it is written is known from the second look on.
-            let to_data = replica
-                .sending()
-                .into_iter()
-                .filter(|s| known.is_some() && data(s.to));
-            sending.extend(to_data.map(|s| (i, (*shard, s.to, s.began), s)));
+            let known = s.sending.iter().filter(|_| known.is_some());
+            sending.extend(known.map(|(p, kept)| (i, (s.shard, p.to, p.began), p, *kept)));
         }
         self.transfers
-            .retain(|key, _| sending.iter().any(|(_, k, _)| k == key));
+            .retain(|key, _| sending.iter().any(|(_, k, ..)| k == key));
         let share = |of: usize, least: u64| {
             let mut sizes = held[of].to_vec();
             sending.iter().for_each(|(i, ..)| sizes[*i] = u64::MAX);
@@ -289,38 +339,35 @@ impl Slowing {
             bytes: share(0, LOG_BYTES_KEPT),
             entries: share(1, LEAST_ENTRIES),
         };
-        for (_, (_, to, _), _) in &sending {
+        for (_, (_, to, _), ..) in &sending {
             self.nodes.entry(*to).or_insert_with(|| Slow {
                 allowance: Allowance::new(self.most, now),
                 slowed: None,
                 short: None,
             });
         }
-        let mut rates = HashMap::<usize, Writes>::new();
+        let mut rates = vec![None::<Writes>; seen.len()];
         for (to, node) in &mut self.nodes {
             let slows = |(key, t): (&Key, &Transfer)| {
                 key.1 == *to && t.slows == Slows::Now && waited.contains(&key.0)
             };
             let slowed = self.transfers.iter().any(slows);
             let (left, mut short) = (node.allowance.look(now, slowed), false);
-            for (i, key, s) in sending.iter().filter(|(_, key, _)| key.1 == *to) {
+            for (i, key, p, kept) in sending.iter().filter(|(_, key, ..)| key.1 == *to) {
                 let transfer = self.transfers.entry(*key);
                 let transfer = transfer.or_insert_with(Transfer::new);
-                let logs = (replicas[*i].1.kept_since(s.entry), share);
-                let rate = transfer.look(now, (s.sent, s.files), self.wrote[&key.0].1, logs, left);
+                let (sent, wrote) = ((p.sent, p.files), self.wrote[&key.0].1);
+                let rate = transfer.look(now, sent, wrote, (*kept, share), left);
                 short |= transfer.short;
                 if let Some(rate) = rate {
-                    let least = rates.entry(*i).or_insert(rate);
+                    let least = rates[*i].get_or_insert(rate);
                     least.bytes = least.bytes.min(rate.bytes);
                     least.entries = least.entries.min(rate.entries);
                 }
             }
             node.tell(Uuid::from_u128(*to), now, slowed, short);
         }
-        for (i, (_, replica)) in replicas.iter().enumerate() {
-            replica.slow_writes(rates.get(&i).copied());
-        }
-        metrics::gauge!(SHARDS_SLOWED).set(waited.len() as f64);
+        rates
     }
 }
 
@@ -332,62 +379,83 @@ mod tests {
     const GB: f64 = 1e9;
 
     /// What became of a transfer simulated second by second ([`run`]).
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct Ended {
         installed: bool,
-        /// How long it lasted, and for how much of that its Shard's writes were slowed.
+        /// How long it lasted, for how much of that its Shard's writes were held to a rate, however
+        /// high, and for how much some waited.
         lasted: u64,
-        slowed: u64,
-        /// How many times they began to be.
+        held: u64,
+        waited: u64,
+        /// How many times it began to slow them.
         begun: u64,
         /// The part of its share its log took at the most, and the least rate writes were given, as
-        /// a part of theirs.
+        /// a part of what they asked.
         filled: f64,
         least: f64,
+        /// Whether the operator was told anything.
+        told: bool,
     }
 
     /// A transfer of `files` bytes that answers `speed(second)` of them each second, then 4 s for
-    /// its end, while clients write `wrote` a second, or what they may; given up once the log takes
-    /// its `share`, `allowed` left at its start.
+    /// its end, while clients write `wants(second)`, or what they may; given up once the log takes
+    /// its `share`, `allowed` left at its start. Each second's rate is [`Slowing::decide`]'s, and
+    /// the allowance is spent by the seconds in which a write waited, and by no other.
     fn run(
         files: f64,
         speed: impl Fn(u64) -> f64,
-        wrote: Writes,
+        wants: impl Fn(u64) -> Writes,
         share: Writes,
         allowed: Duration,
     ) -> Ended {
+        const TO: NodeId = 7;
         let began = Instant::now();
-        let mut transfer = Transfer::new();
+        let shard = ShardIdentity {
+            tenant_id: 1,
+            collection_id: 1,
+            shard_id: 0,
+        };
+        let mut slowing = Slowing::new(ALLOWANCE);
         let mut allowance = Allowance::new(ALLOWANCE, began);
         allowance.left = allowed;
-        let (mut sent, mut kept, mut end) = (0.0, Writes::default(), 0);
-        let mut ended = Ended {
-            installed: false,
-            lasted: 0,
-            slowed: 0,
-            begun: 0,
-            filled: 0.0,
-            least: 1.0,
+        slowing.nodes.insert(
+            TO,
+            Slow {
+                allowance,
+                slowed: None,
+                short: None,
+            },
+        );
+        // An eighth is for what is written until the next cut.
+        let budget = [share.bytes, share.entries].map(|of| (of / 7.0 * 8.0) as u64);
+        let look = |slowing: &mut Slowing, now, written, sending| {
+            let seen = Seen {
+                shard,
+                written,
+                sending,
+            };
+            slowing.decide(now, &[seen], ([&[0], &[0]], budget))[0]
         };
-        let (mut slowed, mut was) = (false, false);
+        assert_eq!(look(&mut slowing, began, Default::default(), vec![]), None);
+        let (mut sent, mut kept, mut end) = (0.0, Writes::default(), 0);
+        let (mut rate, mut slows) = (None::<Writes>, Slows::NotYet);
+        let mut left = allowed.as_secs_f64();
+        let mut ended = Ended {
+            least: 1.0,
+            ..Default::default()
+        };
         for s in 1..1_000_000 {
-            let now = began + Duration::from_secs(s);
-            sent = (sent + speed(s)).min(files);
-            let left = allowance.look(now, slowed);
-            let counts = (sent as u64, files as u64);
-            let rate = transfer.look(now, counts, wrote, (kept, share), left);
+            let (now, asked) = (began + Duration::from_secs(s), wants(s));
             let part = rate.map_or(1.0, |r| {
-                (r.bytes / wrote.bytes)
-                    .min(r.entries / wrote.entries)
-                    .min(1.0)
+                let part = (r.bytes / asked.bytes).min(r.entries / asked.entries);
+                part.min(1.0)
             });
-            slowed = part < 1.0;
-            ended.begun += u64::from(rate.is_some() && !was);
-            was = rate.is_some();
-            ended.slowed += u64::from(slowed);
+            let waited = part < 1.0;
+            kept.bytes += asked.bytes * part;
+            kept.entries += asked.entries * part;
+            ended.held += u64::from(rate.is_some());
+            ended.waited += u64::from(waited);
             ended.least = ended.least.min(part);
-            kept.bytes += wrote.bytes * part;
-            kept.entries += wrote.entries * part;
             ended.filled = (kept.bytes / share.bytes).max(kept.entries / share.entries);
             ended.lasted = s;
             end += u64::from(sent >= files);
@@ -395,16 +463,38 @@ mod tests {
             if ended.installed || ended.filled > 1.0 {
                 return ended;
             }
+            sent = (sent + speed(s)).min(files);
+            let progress = Progress {
+                to: TO,
+                began,
+                entry: 0,
+                files: files as u64,
+                sent: sent as u64,
+            };
+            rate = look(&mut slowing, now, (kept, waited), vec![(progress, kept)]);
+            let node = &slowing.nodes[&TO];
+            left = (left + 0.1).min(3_600.0) - f64::from(u8::from(waited));
+            left = left.max(0.0);
+            let found = node.allowance.left.as_secs_f64();
+            assert!((found - left).abs() < 0.01, "{found} s left: {ended:?}");
+            ended.told |= node.slowed.is_some() || node.short.is_some();
+            let transfer = slowing.transfers.values().next().unwrap();
+            ended.begun += u64::from(slows != Slows::Now && transfer.slows == Slows::Now);
+            slows = transfer.slows;
         }
         panic!("without an end: {ended:?}");
     }
 
-    /// Bytes alone: entries far from their bound.
+    /// Bytes alone, entries far from their bound: each second, by [`steady`].
     fn of(bytes: f64) -> Writes {
         Writes {
             bytes,
             entries: bytes / 290_000.0,
         }
+    }
+
+    fn steady(writes: Writes) -> impl Fn(u64) -> Writes {
+        move |_| writes
     }
 
     fn share(bytes: f64) -> Writes {
@@ -432,40 +522,42 @@ mod tests {
         let alone = run(
             10.0 * GB,
             |_| 250.0 * MB,
-            of(75.0 * MB),
+            steady(of(75.0 * MB)),
             share(10.0 * GB),
             ALLOWANCE,
         );
-        assert!(alone.installed && alone.slowed == 0, "{alone:?}");
+        assert!(alone.installed && alone.held == 0, "{alone:?}");
         // 100 GB at 250 MB/s is 400 s, in which 75 MB/s would be 30 GB.
         let slowed = run(
             100.0 * GB,
             |_| 250.0 * MB,
-            of(75.0 * MB),
+            steady(of(75.0 * MB)),
             share(10.0 * GB),
             ALLOWANCE,
         );
         assert!(slowed.installed && slowed.begun == 1, "{slowed:?}");
+        assert!(slowed.told, "{slowed:?}");
         assert!((0.6..0.8).contains(&slowed.filled), "{slowed:?}");
         assert!((LEAST..0.3).contains(&slowed.least), "{slowed:?}");
         // To 3 GB, a twentieth.
         let hopeless = run(
             100.0 * GB,
             |_| 250.0 * MB,
-            of(75.0 * MB),
+            steady(of(75.0 * MB)),
             share(2.0 * GB),
             ALLOWANCE,
         );
-        assert!(!hopeless.installed && hopeless.slowed == 0, "{hopeless:?}");
+        assert!(!hopeless.installed && hopeless.held == 0, "{hopeless:?}");
         // 100 GB at 20 MB/s is 83 minutes.
         let long = run(
             100.0 * GB,
             |_| 20.0 * MB,
-            of(4.0 * MB),
+            steady(of(4.0 * MB)),
             share(10.0 * GB),
             ALLOWANCE,
         );
-        assert!(!long.installed && long.slowed == 0, "{long:?}");
+        assert!(!long.installed && long.held == 0, "{long:?}");
+        assert!(long.told, "that too little is left: {long:?}");
         // By entries, each of some 400 bytes, 20,000 a second against a share of 500,000.
         let small = Writes {
             bytes: 8.0 * MB,
@@ -475,9 +567,56 @@ mod tests {
             bytes: 10.0 * GB,
             entries: 500_000.0,
         };
-        let entries = run(20.0 * GB, |_| 250.0 * MB, small, few, ALLOWANCE);
-        assert!(entries.installed && entries.slowed > 60, "{entries:?}");
+        let entries = run(20.0 * GB, |_| 250.0 * MB, steady(small), few, ALLOWANCE);
+        assert!(entries.installed && entries.waited > 60, "{entries:?}");
         assert!(entries.filled < 0.8, "{entries:?}");
+    }
+
+    /// A transfer with room for all its Shard is written holds no write to a rate, however high, and
+    /// the operator is told nothing; nor where little is left of the allowance, and the transfer lasts
+    /// for hours. Fails with writes held as soon as the transfer fits, and with a short allowance
+    /// told of whatever the writes.
+    #[test]
+    fn a_transfer_with_room_for_the_writes_holds_none_spends_nothing_and_tells_nothing() {
+        let minute = Duration::from_secs(60);
+        for (files, speed, writes, allowed) in [
+            (10.0 * GB, 250.0 * MB, 75.0 * MB, ALLOWANCE),
+            (1.0 * GB, 250.0 * MB, 75.0 * MB, ALLOWANCE),
+            (100.0 * GB, 10.0 * MB, 0.5 * MB, minute),
+            (100.0 * GB, 250.0 * MB, 0.0, minute),
+        ] {
+            let ample = run(
+                files,
+                |_| speed,
+                steady(of(writes)),
+                share(10.0 * GB),
+                allowed,
+            );
+            assert!(ample.installed && ample.held == 0, "{ample:?}");
+            assert!(!ample.told, "{ample:?}");
+        }
+    }
+
+    /// Clients that write for some seconds, then none or a tenth for some: each burst is unheld for
+    /// the second it takes to be seen, and the log takes no more than its share for that, the
+    /// transfer always installed.
+    #[test]
+    fn writes_that_come_and_go_do_not_outrun_a_transfer_between_two_looks() {
+        for seed in 0..500u64 {
+            let (on, off) = (1 + seed % 7, 1 + seed % 31);
+            let quiet = if seed % 2 == 0 { 0.0 } else { 7.5 * MB };
+            let bursts = move |s: u64| match s % (on + off) < on {
+                true => of(75.0 * MB),
+                false => of(quiet),
+            };
+            // 83 s, in which 75 MB/s would be 6.2 GB.
+            let speed = wavers(250.0 * MB, 0.2, seed);
+            let ended = run(20.0 * GB, speed, bursts, share(3.0 * GB), ALLOWANCE);
+            assert!(
+                ended.installed && ended.begun <= 1,
+                "seed {seed}: {ended:?}"
+            );
+        }
     }
 
     /// A transfer whose speed wavers by a third, a tenth of its writes' rate about what it needs, or
@@ -491,21 +630,24 @@ mod tests {
             let near = 0.8 + (seed % 20) as f64 * 0.03;
             // 410 s at 7.5 MB/s, a tenth, in three quarters of it, and what it has in hand.
             let by_rate = share(near * 410.0 * 7.5 * MB / DURING * SLACK);
-            let rate = run(100.0 * GB, speed(), of(75.0 * MB), by_rate, ALLOWANCE);
+            let rate = run(
+                100.0 * GB,
+                speed(),
+                steady(of(75.0 * MB)),
+                by_rate,
+                ALLOWANCE,
+            );
             let allowed = Duration::from_secs_f64(near * 410.0 * SLACK);
             let time = run(
                 100.0 * GB,
                 speed(),
-                of(75.0 * MB),
+                steady(of(75.0 * MB)),
                 share(10.0 * GB),
                 allowed,
             );
             for ended in [rate, time] {
                 assert!(ended.begun <= 1, "seed {seed}: {ended:?}");
-                assert!(
-                    ended.installed || ended.slowed == 0,
-                    "seed {seed}: {ended:?}"
-                );
+                assert!(ended.installed || ended.held == 0, "seed {seed}: {ended:?}");
                 match ended.begun {
                     0 => not += 1,
                     _ => begun += 1,
@@ -524,12 +666,24 @@ mod tests {
         let slower = |by: f64| move |s| 250.0 * MB / if s < 200 { 1.0 } else { by };
         let short = Duration::from_secs(660);
         for (share, allowed) in [(share(7.0 * GB), ALLOWANCE), (share(20.0 * GB), short)] {
-            let half = run(100.0 * GB, slower(2.0), of(75.0 * MB), share, allowed);
+            let half = run(
+                100.0 * GB,
+                slower(2.0),
+                steady(of(75.0 * MB)),
+                share,
+                allowed,
+            );
             assert!(half.installed && half.begun == 1, "{half:?}");
             assert!(half.least > 0.099, "{half:?}");
-            let quarter = run(100.0 * GB, slower(4.0), of(75.0 * MB), share, allowed);
+            let quarter = run(
+                100.0 * GB,
+                slower(4.0),
+                steady(of(75.0 * MB)),
+                share,
+                allowed,
+            );
             assert!(!quarter.installed && quarter.begun == 1, "{quarter:?}");
-            assert!(quarter.slowed < 225, "slowed on: {quarter:?}");
+            assert!(quarter.held < 225, "slowed on: {quarter:?}");
         }
     }
 
@@ -538,8 +692,14 @@ mod tests {
     #[test]
     fn a_transfer_that_dies_is_let_go_of_and_one_slow_to_install_is_not() {
         let dies = |s| if s < 100 { 250.0 * MB } else { 0.0 };
-        let died = run(100.0 * GB, dies, of(75.0 * MB), share(10.0 * GB), ALLOWANCE);
-        assert!(!died.installed && died.slowed <= 120, "{died:?}");
+        let died = run(
+            100.0 * GB,
+            dies,
+            steady(of(75.0 * MB)),
+            share(10.0 * GB),
+            ALLOWANCE,
+        );
+        assert!(!died.installed && died.held <= 120, "{died:?}");
         let (mut now, mut kept) = (Instant::now(), 0.0);
         let mut transfer = Transfer::new();
         for s in 1..=70 {

@@ -682,8 +682,8 @@ When to change them:
   `thoth_replication_log_budget_bytes`, the budget in force, both once a second.
   A Shard's log must keep every write since a Shard snapshot it sends was captured. So that one to a
   Data Replica fits the Shard's share of the budget, the Shard's writes are slowed while it lasts,
-  to a tenth of their rate at the least, and for an hour in all at most for each Node it goes to,
-  refilled by 6 minutes an hour. A Search-only Replica's slows none.
+  where they would outrun it: to a tenth of their rate at the least, and for an hour in all at most
+  for each Node it goes to, refilled by 6 minutes an hour. A Search-only Replica's slows none.
   - `writes are slowed so that the Shard snapshots this Node sends Node ... fit`: clients may be
     answered 429 until `writes are no longer slowed`, a minute after the last one waited.
     `thoth_replication_shards_slowed` counts the Shards whose writes waited in the last second.
@@ -693,8 +693,8 @@ When to change them:
     transfers that do not fit are given up. That Node stays slow, or its Shards are written faster
     than it takes them: find why, in its disk or the network, or replace it.
   A Shard snapshot that would take the log past the share all the same is given up, so its Shard
-  stays one Replica short: the Node warns, once a minute at most, `Shard snapshot not installed` with the Shard, the
-  Node it was for, the bytes left to send and the speed, counts it in
+  stays one Replica short: the Node warns, once a minute at most, `Shard snapshot not installed`
+  with the Shard, the Node it was for, the bytes left to send and the speed, counts it in
   `thoth_replication_snapshots_given_up_total`, and sends another after a longer wait each time, 10
   minutes at most. If it repeats, the budget is less than what the Shard is written while a
   transfer lasts: raise it, have clients write less until the Replica is whole, or find why the

@@ -4210,6 +4210,64 @@ fn a_data_replica_slower_than_its_shard_s_writes_does_not_take_its_log_past_the_
     the_log_stays_within_its_budget(false, entries, Duration::from_millis(700));
 }
 
+/// RS5, thoth-ng-5eyq.26.4: a Node looks at its Replication WALs once a second while cuts wait for
+/// its disk, here 5 s each, as no Manifest is published and so no snapshot built to cut behind: so a
+/// rate stays on a Shard's writes no longer than a transfer needs it, as one set by hand here.
+/// Fails with the looks waiting for the cuts.
+#[test]
+fn the_logs_are_looked_at_each_second_while_their_cuts_wait_for_the_disk() {
+    const MIB: u64 = 1 << 20;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let config = |dir: &tempfile::TempDir| {
+        let mut config = node_config(dir.path(), Duration::from_secs(30));
+        config.server.replication_log_bytes = 24 * MIB;
+        config
+    };
+    let configs: Vec<Config> = dirs.iter().map(config).collect();
+    let disk = Arc::new(HeldFs::default());
+    let nodes = cluster_on(&network, &configs, |i| match i {
+        0 => Arc::new(Held(Arc::clone(&disk))),
+        _ => Arc::new(RealFs),
+    });
+    let _released = Releases(Arc::clone(&disk));
+    create(&nodes[0], &decl("replicated", 1, 3));
+    let c = same(&nodes).collection(1, "replicated").unwrap().clone();
+    hand_to(&nodes, 0, c.identity(0));
+    let shard = (dirs[0].path().join("collections"))
+        .join(c.id.to_string())
+        .join(format!("shard-{}", c.shards[0].shard_id));
+    assert!(shard.join("CURRENT").is_file(), "{shard:?}");
+    disk.hold(shard.join("CURRENT.tmp"));
+    let (replica, text) = (
+        replica_on(&nodes[0], c.identity(0)),
+        "x".repeat(MIB as usize),
+    );
+    for i in 0..28 {
+        let body = json!({ "fields": { "title": text, "year": i } }).to_string();
+        let path = path("replicated", &format!("pk-{i}"));
+        let put = || call(&nodes[0].api, "PUT", &path, &body);
+        let (status, written) = runtime().block_on(until_ok(Duration::from_secs(60), put));
+        assert_eq!(status, StatusCode::OK, "{written}");
+    }
+    let over = || replica.log_bytes() > 24 * MIB;
+    until(Duration::from_secs(30), "no cut begun", || {
+        !disk.waited.lock().unwrap().is_empty()
+    });
+    for _ in 0..4 {
+        let any = thoth_replication::group::Writes {
+            bytes: 1e9,
+            entries: 1e9,
+        };
+        replica.slow_writes(Some(any));
+        let lifted = || replica.slowed().is_none();
+        until(Duration::from_secs(3), "not looked at", lifted);
+    }
+    assert!(over(), "cut meanwhile");
+    disk.release();
+    until(Duration::from_secs(30), "never cut", || !over());
+}
+
 /// A Shard of three Data Replicas written until the first segment of Node `p`'s Replication WAL,
 /// that of its large writes, has its index (thoth-ng-5eyq.26.4).
 struct Indexed {
