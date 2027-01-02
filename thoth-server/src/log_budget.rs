@@ -36,6 +36,10 @@ const EVERY: Duration = Duration::from_secs(1);
 /// takes for `n` cuts, if longer; no more, as a cut takes a log to the level however far over it is.
 const CUTS: usize = 100;
 const AT_ONCE: usize = 4;
+/// A cut that takes longer is left, to be made again at a later look: no other Shard's is made
+/// meanwhile, and one of a Raft that answers nothing would stop them all. Twice what it waits for a
+/// snapshot to cut behind.
+const CUT_WITHIN: Duration = Duration::from_secs(10);
 
 /// A cut gives back whole segments, so they are a quarter of a Shard's equal share of the budget,
 /// within these and [`SEGMENT_BYTES`]. No Shard is cut far below that share, so each keeps three or
@@ -190,9 +194,7 @@ pub(crate) async fn keep(
             let (least, entries) = (shards * LOG_BYTES_KEPT, counts.iter().sum::<u64>());
             tracing::warn!(held, budget = bytes, entries, shards, least, "the Replication WALs take more than their budget (server.replication_log_bytes) or 4,000,000 entries, and no more of them can go: each Shard keeps 8 MiB (`least` in all), and what its Engine has not made durable yet");
         }
-        // Cuts wait for the disk, for as long as it takes: the looks do not wait for them.
-        while cutting.try_join_next().is_some() {}
-        if !is_over || !cutting.is_empty() {
+        if !is_over {
             continue;
         }
         let largest = if to_bytes.is_some() { &sizes } else { &counts };
@@ -200,13 +202,18 @@ pub(crate) async fn keep(
         for (_, replica) in &replicas {
             replica.give_up_transfers(to.0, to.1);
         }
+        // Cuts wait for the disk: neither the looks nor what is given up at them wait for those.
+        while cutting.try_join_next().is_some() {}
+        if !cutting.is_empty() {
+            continue;
+        }
         let cuts = (largest.iter().zip(&replicas)).filter_map(|(size, (_, r))| {
             Some((*size, (Arc::downgrade(r), r.log_cut(to.0, to.1)?)))
         });
         let cuts = futures_util::stream::iter(due(cuts.collect()));
         let cut = |(_, (replica, through)): (u64, (Weak<Replica>, u64))| async move {
             if let Some(replica) = replica.upgrade() {
-                replica.cut_log(through).await;
+                let _ = tokio::time::timeout(CUT_WITHIN, replica.cut_log(through)).await;
             }
         };
         cutting.spawn(cuts.for_each_concurrent(AT_ONCE, cut));

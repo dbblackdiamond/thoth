@@ -546,6 +546,14 @@ fn writes_held_to_a_rate_go_in_order_each_in_its_turn_and_at_once_when_it_is_lif
             write.await.unwrap().unwrap();
         }
         assert!(since.elapsed() < Duration::from_millis(100));
+        // And what they owed then is forgotten, where they are held again.
+        replica.slow_writes(Some(SLOWLY));
+        group.write(p, "owes", "v").await.unwrap();
+        replica.slow_writes(None);
+        replica.slow_writes(Some(SLOWLY));
+        let since = tokio::time::Instant::now();
+        group.write(p, "anew", "v").await.unwrap();
+        assert!(since.elapsed() < Duration::from_millis(100), "owed still");
     });
 }
 

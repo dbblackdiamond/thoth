@@ -4268,6 +4268,100 @@ fn the_logs_are_looked_at_each_second_while_their_cuts_wait_for_the_disk() {
     until(Duration::from_secs(30), "never cut", || !over());
 }
 
+/// RS5, thoth-ng-5eyq.26.4: a Shard snapshot whose Shard's log passes its share is given up at the next
+/// look, while another Shard's cut waits 5 s for its disk. Fails with none given up while a cut runs.
+#[test]
+fn a_shard_snapshot_is_given_up_in_time_while_another_shard_s_cut_waits_for_the_disk() {
+    const MIB: u64 = 1 << 20;
+    let network = InMemoryNetwork::new(0, Faults::default());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let config = |dir: &tempfile::TempDir| {
+        let mut config = node_config(dir.path(), Duration::from_secs(30));
+        config.server.replication_log_bytes = 24 * MIB;
+        // Its writes are not slowed for it.
+        config.server.slowing = Some(Duration::ZERO);
+        config
+    };
+    let configs: Vec<Config> = dirs.iter().map(config).collect();
+    let disk = Arc::new(HeldFs::default());
+    let mut nodes = cluster_on(&network, &configs, |i| match i {
+        0 => Arc::new(Held(Arc::clone(&disk))),
+        _ => Arc::new(RealFs),
+    });
+    let _released = Releases(Arc::clone(&disk));
+    let [sent, held] = ["sent", "held"].map(|name| {
+        create(&nodes[0], &decl(name, 1, 3));
+        let c = same(&nodes).collection(1, name).unwrap().clone();
+        hand_to(&nodes, 0, c.identity(0));
+        c
+    });
+    let replica = |c: &Collection| replica_on(&nodes[0], c.identity(0));
+    let (sent, other) = (replica(&sent), (replica(&held), &held));
+    let (api, text) = (nodes[0].api.clone(), "x".repeat(MIB as usize));
+    let put = |name: &str, i: u64| {
+        let (api, path) = (api.clone(), path(name, &format!("pk-{i}")));
+        let body = json!({ "fields": { "title": text, "year": i } }).to_string();
+        async move {
+            let put = || call(&api, "PUT", &path, &body);
+            let (status, written) = until_ok(Duration::from_secs(60), put).await;
+            assert_eq!(status, StatusCode::OK, "{written}");
+        }
+    };
+    let gone = nodes.remove(2);
+    network.stop(&gone.id().to_string());
+    stop(gone);
+    // Past the budget, so that it is cut before what the third Node lacks.
+    for i in 0..40 {
+        runtime().block_on(put("sent", i));
+    }
+    nodes.push(up(Arc::new(RealFs), &configs[2], &network));
+    wrap(&network, nodes[2].id(), |handler| {
+        Arc::new(move |request: Vec<u8>| {
+            let handler = Arc::clone(&handler);
+            let chunk = group_message(&request).as_deref() == Some("SnapshotChunk");
+            Box::pin(async move {
+                if chunk {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                handler(request).await
+            })
+        })
+    });
+    let under_way = || !sent.sending().is_empty();
+    until(Duration::from_secs(60), "no transfer began", under_way);
+    // The other Shard's log past the level, with no Manifest published and so no snapshot to cut
+    // behind: its cut waits for one from the next look on, for 5 s.
+    let (other, c) = other;
+    let shard = (dirs[0].path().join("collections"))
+        .join(c.id.to_string())
+        .join(format!("shard-{}", c.shards[0].shard_id));
+    assert!(shard.join("CURRENT").is_file(), "{shard:?}");
+    disk.hold(shard.join("CURRENT.tmp"));
+    let write = |name: &str, n: std::ops::Range<u64>| {
+        let writes = n.map(|i| put(name, i));
+        runtime().block_on(futures_util::future::join_all(writes));
+    };
+    // Each look lifts a rate set by hand, and then gives up.
+    let look = || {
+        let any = thoth_replication::group::Writes {
+            bytes: 1e9,
+            entries: 1e9,
+        };
+        other.slow_writes(Some(any));
+        let lifted = || other.slowed().is_none();
+        until(Duration::from_secs(10), "no look", lifted);
+    };
+    write("held", 0..16);
+    look();
+    assert!(under_way(), "given up before its log is past its share");
+    // All of it after the snapshot.
+    write("sent", 100..124);
+    look();
+    until(Duration::from_millis(500), "sent still", || !under_way());
+    assert!(other.log_bytes() > 15 * MIB, "no cut waited");
+    disk.release();
+}
+
 /// A Shard of three Data Replicas written until the first segment of Node `p`'s Replication WAL,
 /// that of its large writes, has its index (thoth-ng-5eyq.26.4).
 struct Indexed {

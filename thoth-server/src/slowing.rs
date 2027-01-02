@@ -652,7 +652,8 @@ mod tests {
 
     /// Clients that write for some seconds, then none or a tenth for some: each burst is unheld for
     /// the second it takes to be seen, and the log takes no more than its share for that, the
-    /// transfer always installed.
+    /// transfer always installed. And ones that ease for good while they are held are let go of as they
+    /// have room, not at the transfer's end.
     #[test]
     fn writes_that_come_and_go_do_not_outrun_a_transfer_between_two_looks() {
         for seed in 0..500u64 {
@@ -670,6 +671,10 @@ mod tests {
                 "seed {seed}: {ended:?}"
             );
         }
+        let eases = |s| of(if s < 20 { 75.0 * MB } else { 5.0 * MB });
+        let eased = run(20.0 * GB, |_| 250.0 * MB, eases, share(3.0 * GB), ALLOWANCE);
+        assert!(eased.installed && eased.begun == 1, "{eased:?}");
+        assert!(eased.held < 40 && eased.lasted > 80, "{eased:?}");
     }
 
     /// A transfer whose speed wavers by a third, slow for up to its first 8 seconds, a tenth of its
