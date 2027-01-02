@@ -755,17 +755,27 @@ mod tests {
     /// waits for as long as it would fit if it began at once.
     #[test]
     fn a_transfer_whose_share_fills_in_seconds_does_not_wait_until_it_is_full() {
+        let writes = Writes {
+            bytes: 75.0 * MB,
+            entries: 5_000.0,
+        };
+        let share = |bytes: f64, entries: f64| Writes {
+            bytes: bytes * writes.bytes,
+            entries: entries * writes.entries,
+        };
         let (mut savable, mut lost) = (0, Vec::new());
         for lasts in 4..=30 {
             for fills in 12..=20 {
                 let (lasts, fills) = (f64::from(lasts), f64::from(fills) / 2.0);
-                let writes = steady(of(75.0 * MB));
-                let speed = |_| 250.0 * MB;
-                let share = share(fills * 75.0 * MB);
-                let ended = run(lasts * 250.0 * MB, speed, writes, share, ALLOWANCE);
-                if 6.0 + 0.1 * (lasts + 3.0 - 6.0).max(0.0) <= fills {
-                    savable += 1;
-                    lost.extend((!ended.installed).then_some((lasts, fills)));
+                if 6.0 + 0.1 * (lasts + 3.0 - 6.0).max(0.0) > fills {
+                    continue;
+                }
+                savable += 1;
+                // By bytes, then by entries.
+                for share in [share(fills, 1e3), share(1e3, fills)] {
+                    let files = lasts * 250.0 * MB;
+                    let ended = run(files, |_| 250.0 * MB, steady(writes), share, ALLOWANCE);
+                    lost.extend((!ended.installed).then_some((lasts, share)));
                 }
             }
         }
