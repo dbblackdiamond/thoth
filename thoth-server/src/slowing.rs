@@ -4,6 +4,13 @@
 //! transfer would be given up then, and its group stay one Data Replica short for as long as it is
 //! written so fast. Decided once a second, from what the last ones showed: so for none whose writes
 //! fill the share in a few seconds.
+//!
+//! A transfer's first seconds are slow, and all of them are while writes go at full speed: judged by
+//! them, it begins to slow writes too late, when only a tenth of their rate is left to them, or never.
+//! So in its first ten it begins by its last second, where that was faster, and with nothing in hand
+//! ([`BEGINS_WITHIN`]). Where that second was a burst, of a transfer too slow for good, writes are held
+//! for nothing for 10 to 20 s: it then lets go, slows none again, and is given up as its Shard fills the
+//! share. One that misses by little may hold them to its end.
 use crate::log_budget::level;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -17,10 +24,18 @@ use uuid::Uuid;
 pub const SHARDS_SLOWED: &str = "thoth_replication_shards_slowed";
 
 /// How far back a transfer's speed is measured, from the first look that finds a chunk answered: what
-/// passed before is its receiver's start. Before that much of it is known, it is trusted less
-/// ([`SLACK`]), as a small share is full by then; and at that first look it has none: nothing is
-/// slowed.
+/// passed before is its receiver's start. At that first look it has none: nothing is slowed.
 const SPEED_OVER: Duration = Duration::from_secs(10);
+
+/// Before that much of it is known, its last second's speed counts where it is faster, for the begin
+/// alone, since a look as long ago as this at the least. The rate and the letting go are by what is
+/// known, which a burst sways for no longer than [`SPEED_OVER`].
+const LAST: Duration = Duration::from_millis(500);
+
+/// A transfer that its Shard's writes outrun begins to slow them at once, but for its first seconds: so
+/// long it waits while it would fit even if it took [`SLACK`] squared as long, as one with room for them
+/// all looks as if it had none until it is at speed.
+const BEGINS_WITHIN: Duration = Duration::from_secs(5);
 
 /// What a transfer takes past its files' last byte: its last frames and its install, which do not
 /// grow with its Shard. One that takes longer is taken to last as long again as it already has. No
@@ -36,11 +51,12 @@ const DURING: f64 = 0.75;
 /// none, and is given up as they fill the share.
 const LEAST: f64 = 0.1;
 
-/// A transfer begins to slow writes only where it would end in time however much longer it took, up
-/// to this, squared before [`SPEED_OVER`] of its speed is known: in what is left of the allowance,
-/// and in [`DURING`] of the share. It lets go, for good, once it would not at all, by the whole
-/// share, at every look for [`SPEED_OVER`]. So one whose speed wavers does not slow writes and let go
-/// by turns, nor spend the allowance and then be given up all the same.
+/// A transfer begins to slow writes only where it would end in time even if it took so much longer, in
+/// what is left of the allowance and in [`DURING`] of the share; before [`SPEED_OVER`] of its speed is
+/// known, where it would if it took no longer, as it is then faster than it looks. It lets go, for good,
+/// once it would not at all, by the whole share, at every look for [`SPEED_OVER`] since it began. So
+/// one whose speed wavers does not slow writes and let go by turns, nor spend the allowance and then
+/// be given up all the same.
 const SLACK: f64 = 1.25;
 
 /// How long a Node may slow writes for the transfers to one other Node, in all: a Node that stays
@@ -135,16 +151,25 @@ impl Transfer {
         while (self.marks.get(1)).is_some_and(|(at, _)| now.duration_since(*at) >= SPEED_OVER) {
             self.marks.pop_front();
         }
-        let (since, before) = self.marks[0];
-        let speed = (sent - before) as f64 / now.duration_since(since).as_secs_f64();
+        let past = |(at, _): &(Instant, u64)| now.duration_since(*at);
+        let speed = |mark: &(Instant, u64)| (sent - mark.1) as f64 / past(mark).as_secs_f64();
+        let (known, mean) = (past(&self.marks[0]), speed(&self.marks[0]));
+        // Two looks may come closer than a second, after a disk slow to answer how full it is.
+        let last = self
+            .marks
+            .iter()
+            .rev()
+            .find(|m| past(m) >= LAST)
+            .map_or(0.0, speed);
         if sent >= files {
             self.ending.get_or_insert(now);
         }
-        let time = match self.ending {
+        let time_at = |speed: f64| match self.ending {
             Some(since) => now.duration_since(since).max(END).as_secs_f64(),
             None if speed > 0.0 => (files - sent) as f64 / speed + END.as_secs_f64(),
             None => f64::INFINITY,
         };
+        let time = time_at(mean);
         let room = |of: f64| Writes {
             bytes: share.bytes * of - kept.bytes,
             entries: share.entries * of - kept.entries,
@@ -159,32 +184,35 @@ impl Transfer {
         // What is left is refilled meanwhile.
         let spared = |time: f64| time <= allowed.as_secs_f64() + time / f64::from(REFILL);
         // Looked at again a second on: writes that come back at once outrun it for that long.
-        let most = Writes {
+        let most = |time: f64| Writes {
             bytes: room(DURING).bytes / time,
             entries: room(DURING).entries / time,
         };
-        let outrun = most.bytes < wrote.bytes || most.entries < wrote.entries;
-        let slack = match now.duration_since(since) < SPEED_OVER {
-            true => SLACK * SLACK,
-            false => SLACK,
-        };
-        self.late = match outrun && !(fits(time, room(1.0)) && spared(time)) {
+        let outrun =
+            |time: f64| most(time).bytes < wrote.bytes || most(time).entries < wrote.entries;
+        let begun = self.slows == Slows::Now;
+        self.late = match begun && outrun(time) && !(fits(time, room(1.0)) && spared(time)) {
             true => self.late.or(Some(now)),
             false => None,
         };
         let late = (self.late).is_some_and(|since| now.duration_since(since) >= SPEED_OVER);
+        let (time_then, slack) = match known < SPEED_OVER {
+            true => (time_at(mean.max(last)), 1.0),
+            false => (time, SLACK),
+        };
+        let waits = known < BEGINS_WITHIN && fits(time_then * SLACK * SLACK, room(DURING));
+        let in_time = fits(time_then * slack, room(DURING)) && spared(time_then * slack);
         self.slows = match self.slows {
-            Slows::NotYet if outrun && fits(time * slack, room(DURING)) && spared(time * slack) => {
-                Slows::Now
-            }
+            Slows::NotYet if outrun(time_then) && in_time && !waits => Slows::Now,
             Slows::Now if late => Slows::NoMore,
             as_it_was => as_it_was,
         };
-        self.short = self.slows != Slows::Now && outrun && fits(time, room(1.0)) && !spared(time);
+        let only_short = fits(time_then, room(1.0)) && !spared(time_then);
+        self.short = self.slows != Slows::Now && outrun(time_then) && only_short;
         // Never so little that small writes stop.
-        (self.slows == Slows::Now && outrun).then(|| Writes {
-            bytes: most.bytes.max(least.bytes).max(65_536.0),
-            entries: most.entries.max(least.entries).max(1.0),
+        (self.slows == Slows::Now && outrun(time)).then(|| Writes {
+            bytes: most(time).bytes.max(least.bytes).max(65_536.0),
+            entries: most(time).entries.max(least.entries).max(1.0),
         })
     }
 }
@@ -387,8 +415,9 @@ mod tests {
         lasted: u64,
         held: u64,
         waited: u64,
-        /// How many times it began to slow them.
+        /// How many times it began to slow them, and when last.
         begun: u64,
+        since: u64,
         /// The part of its share its log took at the most, and the least rate writes were given, as
         /// a part of what they asked.
         filled: f64,
@@ -404,6 +433,17 @@ mod tests {
     fn run(
         files: f64,
         speed: impl Fn(u64) -> f64,
+        wants: impl Fn(u64) -> Writes,
+        share: Writes,
+        allowed: Duration,
+    ) -> Ended {
+        run_by(files, |s, _| speed(s), wants, share, allowed)
+    }
+
+    /// [`run`], the speed told whether writes are held too.
+    fn run_by(
+        files: f64,
+        speed: impl Fn(u64, bool) -> f64,
         wants: impl Fn(u64) -> Writes,
         share: Writes,
         allowed: Duration,
@@ -463,7 +503,7 @@ mod tests {
             if ended.installed || ended.filled > 1.0 {
                 return ended;
             }
-            sent = (sent + speed(s)).min(files);
+            sent = (sent + speed(s, rate.is_some())).min(files);
             let progress = Progress {
                 to: TO,
                 began,
@@ -479,7 +519,9 @@ mod tests {
             assert!((found - left).abs() < 0.01, "{found} s left: {ended:?}");
             ended.told |= node.slowed.is_some() || node.short.is_some();
             let transfer = slowing.transfers.values().next().unwrap();
-            ended.begun += u64::from(slows != Slows::Now && transfer.slows == Slows::Now);
+            if slows != Slows::Now && transfer.slows == Slows::Now {
+                (ended.begun, ended.since) = (ended.begun + 1, s);
+            }
             slows = transfer.slows;
         }
         panic!("without an end: {ended:?}");
@@ -595,6 +637,17 @@ mod tests {
             assert!(ample.installed && ample.held == 0, "{ample:?}");
             assert!(!ample.told, "{ample:?}");
         }
+        // Nor where its first seconds are slow, in which it looks as if it had none: single documents on
+        // a host that writes 3,000 a second, 1 in 100 held at the most.
+        let mut held = 0;
+        for seed in 0..1_000 {
+            let (start, then) = (wavers(30.0 * MB, 0.66, seed), wavers(85.0 * MB, 0.33, seed));
+            let speed = |s| if s <= seed % 5 { start(s) } else { then(s) };
+            let writes = steady(of(6.4 * MB));
+            let ended = run(3.4 * GB, speed, writes, share(560.0 * MB), ALLOWANCE);
+            held += u64::from(ended.held > 0);
+        }
+        assert!(held <= 10, "{held} of 1,000 held for nothing");
     }
 
     /// Clients that write for some seconds, then none or a tenth for some: each burst is unheld for
@@ -619,20 +672,26 @@ mod tests {
         }
     }
 
-    /// A transfer whose speed wavers by a third, a tenth of its writes' rate about what it needs, or
-    /// its time about what is left of the allowance: whatever it begins, it slows them once and is
-    /// installed. Fails where it begins and lets go at the same point: by turns, then given up.
+    /// A transfer whose speed wavers by a third, slow for up to its first 8 seconds, a tenth of its
+    /// writes' rate about what it needs, or its time about what is left of the allowance; and a short
+    /// one: whatever it begins, it slows them once and is installed. Fails where it begins and lets go
+    /// at the same point, by turns, then given up; and where those first seconds count against it once
+    /// it has begun.
     #[test]
     fn a_transfer_about_to_need_too_much_begins_once_and_ends_or_does_not_begin() {
         let (mut begun, mut not) = (0, 0);
         for seed in 0..2_000u64 {
-            let speed = || wavers(250.0 * MB, 0.33, seed);
+            let speed = |mean| {
+                let wavers = wavers(mean, 0.33, seed);
+                let (slow, part) = (seed % 9, 0.05 + (seed % 7) as f64 * 0.05);
+                move |s| wavers(s) * if s <= slow { part } else { 1.0 }
+            };
             let near = 0.8 + (seed % 20) as f64 * 0.03;
             // 410 s at 7.5 MB/s, a tenth, in three quarters of it, and what it has in hand.
             let by_rate = share(near * 410.0 * 7.5 * MB / DURING * SLACK);
             let rate = run(
                 100.0 * GB,
-                speed(),
+                speed(250.0 * MB),
                 steady(of(75.0 * MB)),
                 by_rate,
                 ALLOWANCE,
@@ -640,12 +699,19 @@ mod tests {
             let allowed = Duration::from_secs_f64(near * 410.0 * SLACK);
             let time = run(
                 100.0 * GB,
-                speed(),
+                speed(250.0 * MB),
                 steady(of(75.0 * MB)),
                 share(10.0 * GB),
                 allowed,
             );
-            for ended in [rate, time] {
+            let short = run(
+                3.4 * GB,
+                speed(150.0 * MB),
+                steady(of(34.0 * MB)),
+                share((300.0 + (seed % 31) as f64 * 10.0) * MB),
+                ALLOWANCE,
+            );
+            for ended in [rate, time, short] {
                 assert!(ended.begun <= 1, "seed {seed}: {ended:?}");
                 assert!(ended.installed || ended.held == 0, "seed {seed}: {ended:?}");
                 match ended.begun {
@@ -655,6 +721,94 @@ mod tests {
             }
         }
         assert!(begun > 1_000 && not > 500, "{begun} begun, {not} not");
+    }
+
+    /// A transfer slow in its first seconds, as three seen on one machine were, is installed.
+    #[test]
+    fn a_transfer_slow_to_start_slows_writes_before_it_is_too_late() {
+        for seen in [
+            &[4.0, 34.0, 156.0][..],
+            &[4.0, 33.0, 50.0][..],
+            &[4.0, 27.0, 36.0, 104.0][..],
+        ] {
+            let speed = |s: u64| MB * seen.get(s as usize - 1).unwrap_or(&150.0);
+            let writes = steady(of(34.0 * MB));
+            let ended = run(3.4 * GB, speed, writes, share(420.0 * MB), ALLOWANCE);
+            assert!(ended.installed && ended.begun == 1, "{seen:?}: {ended:?}");
+        }
+    }
+
+    /// One slow for as long as writes go at full speed, and some three times faster once they are held,
+    /// as on another machine, where the begin fell 2 to 22 s on and at 22 s left the writes a tenth:
+    /// whatever its speed and theirs waver by, it begins within 10 s, nearly always within 7, and is
+    /// installed. Fails by its speed since it began alone, and with a begin that has time in hand.
+    #[test]
+    fn a_transfer_slow_while_writes_go_at_full_speed_begins_to_slow_them_within_seconds() {
+        for (slow, of_300) in [(20.0, 290), (30.0, 300), (45.0, 300)] {
+            let (mut installed, mut soon) = (0, 0);
+            for seed in 0..300 {
+                let free = wavers(slow * MB, 0.5, seed);
+                let held = wavers(95.0 * MB, 0.33, seed);
+                let writes = wavers(30.0 * MB, 0.35, seed + 777);
+                let speed = |s, is_held| match is_held {
+                    true => held(s),
+                    false => free(s),
+                };
+                // 1 GiB, and the eighth it is cut to less.
+                let share = share(939.5 * MB);
+                let ended = run_by(3.4 * GB, speed, |s| of(writes(s)), share, ALLOWANCE);
+                assert!(ended.since <= 10, "{slow} MB/s, seed {seed}: {ended:?}");
+                installed += u64::from(ended.installed);
+                soon += u64::from(ended.begun == 1 && ended.since <= 7);
+            }
+            assert!(installed >= of_300, "{slow} MB/s: {installed} of 300");
+            assert!(soon >= 270, "{slow} MB/s: {soon} of 300 within 7 s");
+        }
+    }
+
+    /// What that costs where the second was a burst, of a transfer too slow for good: it holds writes
+    /// for 20 s at the most, 10 in which the burst counts in its speed and 10 of looks that say it is
+    /// late, and no more after; and past its first ten seconds one second alone begins nothing. Fails
+    /// where it never lets go, and where the last second counts for good.
+    #[test]
+    fn a_burst_of_a_transfer_too_slow_for_good_holds_writes_for_20_s_at_the_most_and_once() {
+        let mut for_nothing = Vec::new();
+        for slow in [2.0, 5.0, 10.0, 15.0, 20.0, 30.0] {
+            for at in 2..=14 {
+                for burst in [100.0, 200.0, 500.0, 1_000.0] {
+                    let speed = |s| MB * if s == at { burst } else { slow };
+                    let writes = steady(of(34.0 * MB));
+                    let ended = run(3.4 * GB, speed, writes, share(420.0 * MB), ALLOWANCE);
+                    assert!(ended.begun <= 1, "{ended:?}");
+                    if !ended.installed && ended.begun == 1 {
+                        for_nothing.push(ended.held);
+                    }
+                }
+            }
+        }
+        let most = for_nothing.iter().max();
+        assert!(
+            for_nothing.len() > 50 && most <= Some(&20),
+            "{for_nothing:?}"
+        );
+        let speed = |s| MB * if s == 20 { 150.0 } else { 30.0 };
+        let writes = steady(of(34.0 * MB));
+        let later = run(34.0 * GB, speed, writes, share(4.2 * GB), ALLOWANCE);
+        assert!(later.begun == 0, "{later:?}");
+    }
+
+    /// Two looks may come close to each other, where the disk was slow to say how full it is: a chunk
+    /// answered between them is no speed. Fails with the last second taken from the last look.
+    #[test]
+    fn a_chunk_answered_between_two_looks_close_to_each_other_is_no_speed() {
+        let (began, mut transfer) = (Instant::now(), Transfer::new());
+        for (at, sent) in (1..=8).map(|s| (s * 1_000, 2 + 2 * s)).chain([(8_010, 19)]) {
+            let (now, sent) = (began + Duration::from_millis(at), sent * MB as u64);
+            let logs = (of(70.0 * MB), share(420.0 * MB));
+            let files = (3.4 * GB) as u64;
+            let rate = transfer.look(now, (sent, files), of(34.0 * MB), logs, ALLOWANCE);
+            assert!(rate.is_none(), "{at} ms: {rate:?}");
+        }
     }
 
     /// A receiver whose speed halves midway is waited for, its Shard's writes slowed further: what a
